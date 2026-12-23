@@ -26,5 +26,6 @@ if grep -q 'lab-only-sops' "$tmp/enc.yaml"; then
   exit 1
 fi
 SOPS_AGE_KEY_FILE="$tmp/key.txt" sops --decrypt "$tmp/enc.yaml" > "$tmp/dec.yaml"
-diff -u "$tmp/plain.yaml" "$tmp/dec.yaml"
+# sops нормализует отступы YAML, поэтому сверяем содержимое без учёта пробелов
+diff -w -u "$tmp/plain.yaml" "$tmp/dec.yaml"
 echo "sops+age ok: зашифровано, открытого текста нет, расшифровка совпала"
