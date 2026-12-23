@@ -1,0 +1,77 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-kubectl@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: install k3d
+        run: curl -fsSL https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | bash
+
+      - name: create cluster
+        run: |
+          k3d cluster create lab --servers 1 --agents 1 --wait
+          kubectl get nodes
+
+      - name: apply manifests
+        run: |
+          kubectl apply -f manifests/namespace.yaml
+          kubectl apply -f manifests/postgres.yaml
+          kubectl apply -f manifests/vault.yaml
+          kubectl -n secrets rollout status statefulset/postgres --timeout=240s
+          kubectl -n secrets rollout status deploy/vault --timeout=240s
+
+      - name: port-forward
+        run: |
+          kubectl -n secrets port-forward svc/postgres 15432:5432 > /tmp/pf-postgres.log 2>&1 &
+          kubectl -n secrets port-forward svc/vault 8200:8200 > /tmp/pf-vault.log 2>&1 &
+          sleep 3
+
+      - name: python deps
+        run: pip install -r app/requirements.txt
+
+      - name: vault setup (database engine + AppRole)
+        run: python3 scripts/setup_vault.py
+
+      - name: app reads dynamic creds from Vault
+        run: |
+          source /tmp/vault-approle.env
+          export VAULT_ADDR=http://127.0.0.1:8200 DB_HOST=127.0.0.1 DB_PORT=15432
+          python3 app/app.py
+
+      - name: revoke lease and check old creds
+        run: |
+          source /tmp/vault-approle.env
+          export VAULT_ADDR=http://127.0.0.1:8200 VAULT_TOKEN=root DB_HOST=127.0.0.1 DB_PORT=15432
+          python3 scripts/verify_creds.py
+
+      - name: install sops and age
+        run: |
+          curl -fsSL -o /tmp/sops https://github.com/getsops/sops/releases/download/v3.13.3/sops-v3.13.3.linux.amd64
+          sudo install -m 755 /tmp/sops /usr/local/bin/sops
+          curl -fsSL https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz | tar xz -C /tmp
+          sudo install -m 755 /tmp/age/age-keygen /usr/local/bin/age-keygen
+          sops --version
+          age-keygen --version
+
+      - name: sops + age demo
+        run: bash scripts/sops_age_demo.sh
+
+      - name: logs on failure
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide || true
+          kubectl -n secrets logs deploy/vault --tail=100 || true
+          kubectl -n secrets logs statefulset/postgres --tail=100 || true
